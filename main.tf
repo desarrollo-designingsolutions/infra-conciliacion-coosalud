@@ -11,7 +11,7 @@ data "aws_subnets" "public" {
     name   = "vpc-id"
     values = [data.aws_vpc.existing.id]
   }
-  
+
   tags = {
     Type = "public"
   }
@@ -106,7 +106,7 @@ resource "aws_security_group_rule" "ecs_to_rds" {
   to_port                  = 3306
   protocol                 = "tcp"
   source_security_group_id = aws_security_group.svc_sg.id
-  security_group_id        = "sg-050a573ad9c615d0e"  # Security Group de RDS
+  security_group_id        = "sg-050a573ad9c615d0e" # Security Group de RDS
   description              = "Allow ECS to connect to RDS"
 }
 
@@ -154,7 +154,7 @@ resource "aws_lb" "app_alb" {
   load_balancer_type = "application"
   security_groups    = [aws_security_group.alb_sg.id]
   subnets            = local.subnet_ids
-  idle_timeout       = 120
+  idle_timeout       = 600 # 10 minutos para archivos grandes
 
   tags = { Name = "conciliacion-alb" }
 }
@@ -174,6 +174,15 @@ resource "aws_lb_target_group" "tg" {
     interval            = 30
     timeout             = 10
     matcher             = "200-399"
+  }
+
+  # Configuración para manejar conexiones largas
+  deregistration_delay = 30
+
+  stickiness {
+    type            = "lb_cookie"
+    cookie_duration = 86400 # 24 horas
+    enabled         = true
   }
 
   lifecycle {
@@ -262,13 +271,42 @@ resource "aws_iam_role_policy" "logs_policy" {
   policy = data.aws_iam_policy_document.logs_policy.json
 }
 
+resource "aws_iam_role" "task_role" {
+  name               = "conciliacion-ecsTaskRole"
+  assume_role_policy = data.aws_iam_policy_document.ecs_task_assume.json
+  tags               = { Name = "conciliacion-ecsTaskRole" }
+}
+
+data "aws_iam_policy_document" "task_s3_policy" {
+  statement {
+    effect = "Allow"
+    actions = [
+      "s3:GetObject",
+      "s3:PutObject"
+    ]
+    resources = ["arn:aws:s3:::conciliacion-coosalud-files/*"]
+  }
+  statement {
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = ["arn:aws:s3:::conciliacion-coosalud-files"]
+  }
+}
+
+resource "aws_iam_role_policy" "task_s3_policy" {
+  name   = "ECSTaskS3Policy"
+  role   = aws_iam_role.task_role.id
+  policy = data.aws_iam_policy_document.task_s3_policy.json
+}
+
 resource "aws_ecs_task_definition" "app" {
   family                   = "conciliacion-streamlit"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = 512
-  memory                   = 1024
+  cpu                      = 2048 # 2 vCPU para procesar archivos grandes
+  memory                   = 4096 # 4 GB RAM para archivos de 200+ MB
   execution_role_arn       = aws_iam_role.task_execution_role.arn
+  task_role_arn            = aws_iam_role.task_role.arn
 
   container_definitions = jsonencode([
     {
@@ -280,6 +318,11 @@ resource "aws_ecs_task_definition" "app" {
           containerPort = 8501
           protocol      = "tcp"
         }
+      ]
+      environment = [
+        { name = "S3_BUCKET", value = "conciliacion-coosalud-files" },
+        { name = "S3_REGION", value = "us-east-1" },
+        { name = "S3_PREFIX", value = "conciliacion/" }
       ]
       secrets = [
         {
